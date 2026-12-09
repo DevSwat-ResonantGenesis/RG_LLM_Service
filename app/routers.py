@@ -98,6 +98,15 @@ def infer_provider(model: Optional[str]) -> Optional[str]:
     return None
 
 
+def _usable_default() -> str:
+    """The platform default provider, or the first one that has a platform key (no wasted call to a keyless one)."""
+    d = settings.DEFAULT_PROVIDER
+    has = {"anthropic": bool(settings.ANTHROPIC_API_KEY), "openai": bool(settings.OPENAI_API_KEY)}
+    if has.get(d, True):
+        return d
+    return next((p for p, ok in has.items() if ok), d)
+
+
 def _family(provider_name: str) -> str:
     return {"multi_router_groq": "groq", "multi_router_gemini": "gemini"}.get(provider_name, provider_name)
 
@@ -142,7 +151,7 @@ async def chat_completions(
     
     # Build provider fallback order
     # the provider asked for, else the one the requested model belongs to, else the platform default
-    preferred = request.provider or infer_provider(request.model) or settings.DEFAULT_PROVIDER
+    preferred = request.provider or infer_provider(request.model) or _usable_default()
     fallback_order = []
     
     # If user has custom keys, prioritize those providers
@@ -366,7 +375,7 @@ async def chat_completions_stream(
         )
 
     enriched_request = request.model_copy(update={"messages": messages, "stream": True})
-    chosen = request.provider or infer_provider(request.model) or settings.DEFAULT_PROVIDER
+    chosen = request.provider or infer_provider(request.model) or _usable_default()
     provider = get_provider(chosen)
     enriched_request = for_provider(enriched_request, chosen)
 
