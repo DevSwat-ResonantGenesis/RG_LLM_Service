@@ -19,6 +19,23 @@ from ..models import (
 from .base import BaseLLMProvider
 
 
+
+def _fit_params(kwargs: dict) -> dict:
+    """Newer OpenAI models (gpt-5.x, o-series) take max_completion_tokens, and the reasoning ones only the default
+    temperature."""
+    k = dict(kwargs)
+    m = str(k.get("model") or "").lower()
+    if m.startswith(("gpt-5", "o1", "o3", "o4")):
+        if k.get("max_tokens") is not None:
+            k["max_completion_tokens"] = k.pop("max_tokens")
+        else:
+            k.pop("max_tokens", None)
+        if m.startswith(("o1", "o3", "o4")):
+            k.pop("temperature", None)
+    if k.get("max_tokens") is None:
+        k.pop("max_tokens", None)
+    return k
+
 class OpenAIProvider(BaseLLMProvider):
     """OpenAI LLM provider."""
 
@@ -44,6 +61,21 @@ class OpenAIProvider(BaseLLMProvider):
             return None
         return [t.model_dump() for t in tools]
 
+    async def _create(self, kwargs: dict):
+        """Call the API; if it rejects a parameter newer models don't take, adjust it and try once more."""
+        try:
+            return await self.client.chat.completions.create(**kwargs)
+        except Exception as e:
+            msg = str(e)
+            fixed = dict(kwargs)
+            if "max_tokens" in msg and "max_completion_tokens" in msg and "max_tokens" in fixed:
+                fixed["max_completion_tokens"] = fixed.pop("max_tokens")
+            elif "temperature" in msg and "temperature" in fixed:
+                fixed.pop("temperature")
+            else:
+                raise
+            return await self.client.chat.completions.create(**fixed)
+
     async def chat_completion(
         self, request: ChatCompletionRequest
     ) -> ChatCompletionResponse:
@@ -64,7 +96,7 @@ class OpenAIProvider(BaseLLMProvider):
             if request.tool_choice:
                 kwargs["tool_choice"] = request.tool_choice
 
-        response = await self.client.chat.completions.create(**kwargs)
+        response = await self._create(_fit_params(kwargs))
 
         # Convert response
         choices = []
@@ -128,7 +160,7 @@ class OpenAIProvider(BaseLLMProvider):
             if request.tool_choice:
                 kwargs["tool_choice"] = request.tool_choice
 
-        stream = await self.client.chat.completions.create(**kwargs)
+        stream = await self._create(_fit_params(kwargs))
 
         async for chunk in stream:
             if chunk.choices:

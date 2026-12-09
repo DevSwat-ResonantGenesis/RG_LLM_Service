@@ -16,6 +16,16 @@ from .context_adapter import context_adapter
 logger = logging.getLogger(__name__)
 
 
+
+def infer_family(model):
+    """Which multi-router family a model name belongs to (for honouring a requested model)."""
+    m = (model or "").lower().split("/")[-1]
+    if m.startswith("gemini"):
+        return "gemini"
+    if m.startswith(("llama", "mixtral", "gemma", "qwen", "deepseek")):
+        return "groq"
+    return None
+
 class MultiAIRouter:
     """Route queries to different AI providers with automatic fallback."""
 
@@ -503,7 +513,7 @@ class MultiAIRouter:
                 messages.append({"role": "user", "content": str(message)})
 
                 request_body = {
-                    "model": "llama-3.3-70b-versatile",
+                    "model": (getattr(self, "_model_override", None) if infer_family(getattr(self, "_model_override", None)) == "groq" else None) or "llama-3.3-70b-versatile",
                     "messages": messages,
                     "temperature": 0.5,
                     "max_tokens": 16384,
@@ -639,7 +649,8 @@ class MultiAIRouter:
         for key_index, api_key in enumerate(api_keys_to_try):
             try:
                 with httpx.Client() as client:
-                    models_to_try = ["gemini-2.0-flash", "gemini-2.5-flash-lite"]
+                    asked = getattr(self, "_model_override", None)
+                    models_to_try = ([asked] if infer_family(asked) == "gemini" else []) + ["gemini-2.0-flash", "gemini-2.5-flash-lite"]
                     for model_name in models_to_try:
                         try:
                             response = client.post(

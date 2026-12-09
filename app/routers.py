@@ -81,6 +81,39 @@ def get_provider(provider_name: Optional[str] = None):
         return OpenAIProvider()
 
 
+# ── Model → provider: every service can choose any provider and model ──
+def infer_provider(model: Optional[str]) -> Optional[str]:
+    """The provider a model name belongs to (None when it can't be told)."""
+    m = (model or "").lower().split("/")[-1]
+    if not m:
+        return None
+    if m.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "text-embedding")):
+        return "openai"
+    if m.startswith("claude"):
+        return "anthropic"
+    if m.startswith("gemini"):
+        return "multi_router_gemini"
+    if m.startswith(("llama", "mixtral", "gemma", "qwen", "deepseek")):
+        return "multi_router_groq"
+    return None
+
+
+def _family(provider_name: str) -> str:
+    return {"multi_router_groq": "groq", "multi_router_gemini": "gemini"}.get(provider_name, provider_name)
+
+
+def for_provider(req, provider_name: str):
+    """The request as this provider gets it: the requested model only if it belongs to this provider, otherwise the
+    provider's own default (never another provider's model name)."""
+    owner = infer_provider(req.model)
+    if req.model and owner and _family(owner) != _family(provider_name):
+        return req.model_copy(update={"model": None})
+    if req.model and "/" in req.model and owner == provider_name:      # "openai/gpt-5.4" -> "gpt-5.4"
+        return req.model_copy(update={"model": req.model.split("/")[-1]})
+    return req
+
+
+
 @router.post("/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
     request: ChatCompletionRequest,
@@ -108,7 +141,8 @@ async def chat_completions(
     user_keys = request.user_api_keys or {}
     
     # Build provider fallback order
-    preferred = request.provider or settings.DEFAULT_PROVIDER
+    # the provider asked for, else the one the requested model belongs to, else the platform default
+    preferred = request.provider or infer_provider(request.model) or settings.DEFAULT_PROVIDER
     fallback_order = []
     
     # If user has custom keys, prioritize those providers
@@ -128,6 +162,8 @@ async def chat_completions(
         fallback_order.insert(0, "openai")
     elif preferred == "tokenrouter" and settings.ANTHROPIC_BASE_URL and settings.ANTHROPIC_API_KEY:
         fallback_order.insert(0, "anthropic")
+    elif preferred in ("multi_router_gemini", "multi_router_groq") and preferred not in fallback_order:
+        fallback_order.insert(0, preferred)       # a Gemini / Groq model was asked for: its provider first
     
     # Add Groq as fallback only if not already added and no preferred provider
     if "multi_router_groq" not in fallback_order and not preferred:
@@ -153,7 +189,7 @@ async def chat_completions(
                 provider = get_provider(provider_name)
                 
                 async def generate():
-                    async for chunk in provider.chat_completion_stream(enriched_request):
+                    async for chunk in provider.chat_completion_stream(for_provider(enriched_request, provider_name)):
                         yield f"data: {chunk.model_dump_json()}\n\n"
                     yield "data: [DONE]\n\n"
 
@@ -199,6 +235,7 @@ async def chat_completions(
                     elif provider_name == "multi_router_gemini":
                         multi_preferred = "gemini"
                     
+                    multi_router._model_override = enriched_request.model   # honour a requested Gemini/Groq model
                     result = multi_router.route_query(
                         message=message_content,
                         context=messages_as_dicts[:-1] if len(messages_as_dicts) > 1 else None,
@@ -301,7 +338,7 @@ async def chat_completions(
                     else:
                         # Use system API key
                         provider = get_provider(provider_name)
-                        return await provider.chat_completion(enriched_request)
+                        return await provider.chat_completion(for_provider(enriched_request, provider_name))
             except Exception as e:
                 last_error = str(e)
                 continue
@@ -329,7 +366,9 @@ async def chat_completions_stream(
         )
 
     enriched_request = request.model_copy(update={"messages": messages, "stream": True})
-    provider = get_provider(request.provider)
+    chosen = request.provider or infer_provider(request.model) or settings.DEFAULT_PROVIDER
+    provider = get_provider(chosen)
+    enriched_request = for_provider(enriched_request, chosen)
 
     async def event_generator():
         async for chunk in provider.chat_completion_stream(enriched_request):
